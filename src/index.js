@@ -340,15 +340,36 @@ function skipQuiet(qh, t) {
   return t - (t % 60000) + remain * 60000;
 }
 
+// 安静时段结束后不要整点马上发：在时段结束后再随机等 5~90 分钟（按「聊天 ID + 时段结束时间」算，不存状态，重复计算结果一致）。
+function quietResumeOffsetMs(chatId, endAt) {
+  const unit = autoReplyJitterFactor(`quiet:${chatId}`, endAt) - 0.5; // 0 ~ 1
+  return Math.round((5 + unit * 85) * 60 * 1000);
+}
+
+// 这个聊天下一次主动消息的时间（已考虑安静时段）。
+// - 到点时刻落在安静时段里，或到点了但现在还在安静时段里：顺延到时段结束 + 随机延迟。
+// - 否则就是原来的到点时刻（已过期的会马上触发）。
+function autoReplyNextAt(chatId, chat, now = Date.now()) {
+  const qh = (chat.autoReply || {}).quietHours;
+  const at = autoReplyDueAt(chatId, chat, now);
+  let base;
+  if (isQuietAt(qh, at)) base = at;
+  else if (at <= now && isQuietAt(qh, now)) base = now;
+  else return at;
+  const end = skipQuiet(qh, base);
+  let next = end + quietResumeOffsetMs(chatId, end);
+  if (isQuietAt(qh, next)) next = skipQuiet(qh, next); // 极端情况：随机后又落进下一个安静时段
+  return next;
+}
+
 // 下一次 alarm 的时间；没有需要排程的聊天时返回 null。
 function computeNextAlarm(meta, now = Date.now()) {
   let next = 0;
   for (const [chatId, chat] of Object.entries(meta.chats || {})) {
     const ar = chat.autoReply;
     if (!ar || !ar.enabled || !(chat.bodyParts > 0)) continue;
-    let at = autoReplyDueAt(chatId, chat, now);
-    // 落在安静时段内就顺延到时段结束（已过期的按当前时间判断）
-    { const probe = Math.max(at, now); const shifted = skipQuiet(ar.quietHours, probe); if (shifted !== probe) at = shifted; }
+    // 落在安静时段内就顺延到时段结束后再随机等一会儿
+    const at = autoReplyNextAt(chatId, chat, now);
     if (!next || at < next) next = at;
   }
   const pb = meta.phoneBg;
@@ -750,8 +771,7 @@ export class BackgroundBackend {
         .map(([chatId, chat]) => {
           const ar = chat.autoReply;
           const st = (meta.proactiveStatus && meta.proactiveStatus[chatId]) || {};
-          let dueAt = autoReplyDueAt(chatId, chat, now);
-          { const probe = Math.max(dueAt, now); const shifted = skipQuiet(ar.quietHours, probe); if (shifted !== probe) dueAt = shifted; }
+          const dueAt = autoReplyNextAt(chatId, chat, now);
           return {
             chatId, name: chat.remarkName || chat.realName || chatId,
             intervalMin: Math.round(autoReplyIntervalMs(ar.interval) / 60000),
@@ -1250,7 +1270,7 @@ export class BackgroundBackend {
         continue;
       }
 
-      const dueAt = autoReplyDueAt(chatId, chat, now);
+      const dueAt = autoReplyNextAt(chatId, chat, now);
 
       if (dueAt > now) continue;
 
@@ -2433,4 +2453,3 @@ export default {
 
   BackgroundBackend
 };
-
