@@ -28,6 +28,118 @@ function autoReplyIntervalMs(value) {
   return Math.max(5, Number.isFinite(minutes) ? minutes : 60) * 60 * 1000;
 }
 
+// 主动消息的「随机间隔」：真人不会每隔整整 N 分钟找你一次。
+// 实际等待时间 = 设置的间隔 × (0.5 ~ 1.5)。随机数由「聊天 ID + 起算时间」算出来（不存状态），
+// 所以排 alarm、查状态、到点判断三处算出的结果一致；起算时间一变（用户发言 / 刚发过主动消息）就会重新抽一次。
+function autoReplyJitterFactor(chatId, anchor) {
+  let h = 2166136261;
+  const text = `${chatId}:${anchor}`;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const unit = ((h >>> 0) % 10000) / 10000;
+  return 0.5 + unit;
+}
+
+// 这个聊天下一次主动消息的时间（还没考虑安静时段）。
+function autoReplyDueAt(chatId, chat, now = Date.now()) {
+  const ar = chat.autoReply || {};
+  const anchor = latestTimestamp(ar.lastTriggerTime, chat.lastUserMessageAt) || now;
+  const interval = autoReplyIntervalMs(ar.interval);
+  // 随机后也不会短于 3 分钟，避免刚聊完就又来一条
+  const wait = Math.max(3 * 60 * 1000, Math.round(interval * autoReplyJitterFactor(chatId, anchor)));
+  return anchor + wait;
+}
+
+// ---- 主动消息的「系统通知」----
+// 让角色自己判断：话题没结束就顺着往前推进（问进展），话题结束了就自己找话题或简短说一句；
+// 不要换个说法重复上一句，也不要重复已经做过的动作。
+function cleanChatSnippet(raw, max = 100, fromEnd = false) {
+  let t = String(raw == null ? '' : raw);
+  t = t.replace(/<thinking>[\s\S]*?<\/thinking>/g, ' ')
+    .replace(/<\/?user_input>/g, ' ')
+    .replace(/\[system:[^\]]*\]/g, ' ')
+    .replace(/\[[^\[\]：:]{1,40}?的表情包[：:]\s*([^\]]*)\]/g, '（表情包：$1）')
+    .replace(/\[[^\[\]：:]{1,40}?的语音[：:]\s*([^\]]*)\]/g, '（语音：$1）')
+    .replace(/\[[^\[\]：:]{1,40}?发来的照片\/视频[：:]\s*([^\]]*)\]/g, '（照片：$1）')
+    .replace(/\[[^\[\]：:]{1,40}?的消息[：:]\s*([\s\S]*?)\]/g, '$1 / ')
+    .replace(/\s+/g, ' ')
+    .replace(/(\s*\/\s*)+$/, '')
+    .trim();
+  if (t.length > max) t = fromEnd ? '…' + t.slice(-max) : t.slice(0, max) + '…';
+  return t;
+}
+
+function messageText(message) {
+  if (!message) return '';
+  if (typeof message.content === 'string') return message.content;
+  if (Array.isArray(message.content)) return message.content.map(p => (p && p.text) || '').join('');
+  return '';
+}
+
+function formatGap(ms) {
+  const minutes = Math.max(1, Math.round(ms / 60000));
+  if (minutes < 60) return `${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  if (hours < 24) return rest >= 10 ? `${hours} 小时 ${rest} 分钟` : `${hours} 小时`;
+  return `${Math.floor(hours / 24)} 天 ${hours % 24} 小时`;
+}
+
+function buildProactiveNotice(chat, messages, now = Date.now()) {
+  const name = chat.realName || '角色';
+  let lastUser = '', lastAssistant = '';
+  const list = Array.isArray(messages) ? messages : [];
+  for (let i = list.length - 1; i >= 0 && (!lastUser || !lastAssistant); i--) {
+    const m = list[i];
+    if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+    const raw = messageText(m);
+    if (/^\s*\[系统通知/.test(raw) || /^\s*\[incipere\]\s*$/.test(raw) || /^\s*<thinking>\s*$/.test(raw)) continue;
+    if (m.role === 'user' && !lastUser) lastUser = cleanChatSnippet(raw, 100);
+    else if (m.role === 'assistant' && !lastAssistant) lastAssistant = cleanChatSnippet(raw, 100, true);
+  }
+  // 聊天记录如果是放在 system 里的 <chat_history> 块（占位符模式），消息数组里只剩最后一条用户消息，
+  // 这时 AI 上一次说的话要从这个块的末尾找。
+  if (!lastAssistant) {
+    const sys = messageText(list.find(m => m && m.role === 'system'));
+    const block = sys.match(/<chat_history>([\s\S]*?)<\/chat_history>/);
+    if (block) {
+      const lines = block[1].split('\n').filter(l => l.trim() && !/^\s*\[system:/.test(l));
+      // 角色最后一段连续发言：从最后一个「名字:」开头的行起，到下一个别人的发言之前
+      let start = -1;
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (/^[^\[\]\n]{1,40}?[:：]/.test(lines[i]) && !lines[i].startsWith('[')) {
+          if (lines[i].startsWith(`${name}:`) || lines[i].startsWith(`${name}：`)) start = i;
+          break;
+        }
+      }
+      if (start === -1) {
+        for (let i = lines.length - 1; i >= 0; i--) {
+          if (lines[i].startsWith(`${name}:`) || lines[i].startsWith(`${name}：`)) { start = i; break; }
+        }
+      }
+      if (start !== -1) {
+        const joined = [lines[start].slice(name.length + 1), ...lines.slice(start + 1)].join('\n');
+        lastAssistant = cleanChatSnippet(joined, 100, true);
+      }
+    }
+  }
+  const ar = chat.autoReply || {};
+  const userAt = Number(chat.lastUserMessageAt) || 0;
+  const triggerAt = Number(ar.lastTriggerTime) || 0;
+  const userPart = lastUser
+    ? `我最后一次发言${userAt ? '是 ' + formatGap(now - userAt) + '前' : ''}：“${lastUser}”。`
+    : '';
+  const selfPart = lastAssistant
+    ? `你上一次说的最后一句是：“${lastAssistant}”${triggerAt && triggerAt > userAt ? '（那是你上次主动发的，已过去 ' + formatGap(now - triggerAt) + '）' : ''}。`
+    : '';
+  return `[系统通知：现在由${name}主动给我发消息，我暂时没有回复。${userPart}${selfPart}请先自己判断话题的状态再决定说什么：\n`
+    + `1. 话题还没结束（有没说完的事、约定、问题，或我说过要去做某件事）：可以顺着它接着聊，但要往前推进。时间已经过去了，那件事很可能已经发生或结束，可以自然地问进展或结果，不要再去回应我那句话，也不要把你已经做过的举动（比如亲亲、道别、嘱咐）再做一遍。\n`
+    + `2. 话题已经自然结束：你可以自己找个话题（符合你的人设和日常，比如分享你这会儿在做的事、想到的事），也可以只是随口简短说一两句，不必每次都硬开新话题。\n`
+    + `无论哪种，都不要换个说法重复你上一次说过的话。]`;
+}
+
 // 恒定时间比较：不因为前几位相同就更早返回，避免通过响应时间间接猜出 Token。
 function timingSafeEqualText(a, b) {
   const enc = new TextEncoder();
@@ -228,15 +340,36 @@ function skipQuiet(qh, t) {
   return t - (t % 60000) + remain * 60000;
 }
 
+// 安静时段结束后不要整点马上发：在时段结束后再随机等 5~90 分钟（按「聊天 ID + 时段结束时间」算，不存状态，重复计算结果一致）。
+function quietResumeOffsetMs(chatId, endAt) {
+  const unit = autoReplyJitterFactor(`quiet:${chatId}`, endAt) - 0.5; // 0 ~ 1
+  return Math.round((5 + unit * 85) * 60 * 1000);
+}
+
+// 这个聊天下一次主动消息的时间（已考虑安静时段）。
+// - 到点时刻落在安静时段里，或到点了但现在还在安静时段里：顺延到时段结束 + 随机延迟。
+// - 否则就是原来的到点时刻（已过期的会马上触发）。
+function autoReplyNextAt(chatId, chat, now = Date.now()) {
+  const qh = (chat.autoReply || {}).quietHours;
+  const at = autoReplyDueAt(chatId, chat, now);
+  let base;
+  if (isQuietAt(qh, at)) base = at;
+  else if (at <= now && isQuietAt(qh, now)) base = now;
+  else return at;
+  const end = skipQuiet(qh, base);
+  let next = end + quietResumeOffsetMs(chatId, end);
+  if (isQuietAt(qh, next)) next = skipQuiet(qh, next); // 极端情况：随机后又落进下一个安静时段
+  return next;
+}
+
 // 下一次 alarm 的时间；没有需要排程的聊天时返回 null。
 function computeNextAlarm(meta, now = Date.now()) {
   let next = 0;
-  for (const chat of Object.values(meta.chats || {})) {
+  for (const [chatId, chat] of Object.entries(meta.chats || {})) {
     const ar = chat.autoReply;
     if (!ar || !ar.enabled || !(chat.bodyParts > 0)) continue;
-    let at = (latestTimestamp(ar.lastTriggerTime, chat.lastUserMessageAt) || now) + autoReplyIntervalMs(ar.interval);
-    // 落在安静时段内就顺延到时段结束（已过期的按当前时间判断）
-    { const probe = Math.max(at, now); const shifted = skipQuiet(ar.quietHours, probe); if (shifted !== probe) at = shifted; }
+    // 落在安静时段内就顺延到时段结束后再随机等一会儿
+    const at = autoReplyNextAt(chatId, chat, now);
     if (!next || at < next) next = at;
   }
   const pb = meta.phoneBg;
@@ -638,8 +771,7 @@ export class BackgroundBackend {
         .map(([chatId, chat]) => {
           const ar = chat.autoReply;
           const st = (meta.proactiveStatus && meta.proactiveStatus[chatId]) || {};
-          let dueAt = (latestTimestamp(ar.lastTriggerTime, chat.lastUserMessageAt) || now) + autoReplyIntervalMs(ar.interval);
-          { const probe = Math.max(dueAt, now); const shifted = skipQuiet(ar.quietHours, probe); if (shifted !== probe) dueAt = shifted; }
+          const dueAt = autoReplyNextAt(chatId, chat, now);
           return {
             chatId, name: chat.remarkName || chat.realName || chatId,
             intervalMin: Math.round(autoReplyIntervalMs(ar.interval) / 60000),
@@ -1138,12 +1270,7 @@ export class BackgroundBackend {
         continue;
       }
 
-      const interval = autoReplyIntervalMs(ar.interval);
-
-      const last = latestTimestamp(ar.lastTriggerTime, chat.lastUserMessageAt) || now;
-
-      const dueAt =
-        last + interval;
+      const dueAt = autoReplyNextAt(chatId, chat, now);
 
       if (dueAt > now) continue;
 
@@ -1190,8 +1317,7 @@ export class BackgroundBackend {
 
           body.messages.push({
             role: 'user',
-            content:
-              `[系统通知：我已经有一段时间没有和你互动了，请以${chat.realName || '角色'}的身份主动延续之前的对话、发起新话题，或对时间流逝做出反应。]`
+            content: buildProactiveNotice(chat, body.messages, now)
           });
 
           const response = await callAI(proactiveAi, body);
