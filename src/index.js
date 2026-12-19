@@ -140,6 +140,42 @@ function buildProactiveNotice(chat, messages, now = Date.now()) {
     + `无论哪种，都不要换个说法重复你上一次说过的话。]`;
 }
 
+// ---- 手机状态陪伴的「小抄」----
+// 给角色一份「刚才聊到哪、你已经说过什么」，避免它把上一句话再说一遍（与 UwU 前台 phone_status.js 的 recapForReact 一致）。
+function buildPhoneRecap(chat, messages, myName) {
+  const me = (chat && chat.realName) || '你';
+  const tidy = (raw) => cleanChatSnippet(raw, 60).replace(/[\[\]]/g, '');
+  let lines = [], said = [];
+  const list = Array.isArray(messages) ? messages : [];
+  for (let i = list.length - 1; i >= 0 && lines.length < 6; i--) {
+    const m = list[i];
+    if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+    const raw = messageText(m);
+    if (/^\s*\[(?:system|系统通知)/.test(raw) || /^\s*\[incipere\]\s*$/.test(raw) || /^\s*<thinking>\s*$/.test(raw)) continue;
+    const txt = tidy(raw);
+    if (!txt) continue;
+    if (m.role === 'assistant') { lines.unshift(`${me}：${txt}`); if (said.length < 3) said.unshift(txt); }
+    else lines.unshift(`${myName}：${txt}`);
+  }
+  // 聊天记录放在 system 里的 <chat_history> 块（占位符模式）时，消息数组里没有历史，从这个块的末尾找
+  if (!said.length) {
+    const sys = messageText(list.find(m => m && m.role === 'system'));
+    const block = sys.match(/<chat_history>([\s\S]*?)<\/chat_history>/);
+    if (block) {
+      const rows = block[1].split('\n').filter(l => l.trim() && !/^\s*\[system:/.test(l)).slice(-6);
+      lines = []; said = [];
+      for (const row of rows) {
+        const txt = tidy(row);
+        if (!txt) continue;
+        lines.push(txt);
+        if (row.startsWith(`${me}:`) || row.startsWith(`${me}：`)) said.push(tidy(row.slice(me.length + 1)));
+      }
+      said = said.filter(Boolean).slice(-3);
+    }
+  }
+  return { lines, said };
+}
+
 // 恒定时间比较：不因为前几位相同就更早返回，避免通过响应时间间接猜出 Token。
 function timingSafeEqualText(a, b) {
   const enc = new TextEncoder();
@@ -1177,9 +1213,12 @@ export class BackgroundBackend {
           body.model = ai.model;
           const M = c.myName || '用户';
           const snap = phoneDescribe(c, st, now);
+          const rc = buildPhoneRecap(chat, body.messages, M);
+          const recapPart = rc.lines.length ? `\n最近的聊天记录（从早到晚）：${rc.lines.join(' ｜ ')}` : '';
+          const saidPart = rc.said.length ? `\n你已经说过的话（不要再说一遍，也不要换个说法、换个动作重复）：${rc.said.map(x => '“' + x + '”').join('、')}` : '';
           body.messages.push({
             role: 'user',
-            content: `[system: 手机状态同步：${M}${pick.d}（${phoneHHMM(c.tz, pick.t)}）。现在由你主动对${M}说话：用自己的口吻自然地回应这件事，一两句即可，可以结合刚才的聊天氛围和你的性格，关心、提醒或调侃一下；不要逐项播报数据。你是真的看得到对方的手机状态，如果对方问起你怎么知道，就坦然说是你看到的，不要说是猜的。如果这和刚才聊天的氛围不搭，就顺着当前话题带过。${snap ? '\n当前手机状态（实时）：\n' + snap : ''}]`
+            content: `[system: 手机状态同步：${M}${pick.d}（${phoneHHMM(c.tz, pick.t)}）。这是刚刚发生的一件新情况，不是${M}发来的聊天消息，不要当成是在回应你上一句话。${recapPart}${saidPart}\n现在由你主动对${M}说话：只针对这件新情况，用自己的口吻自然回应，一两句即可，可以关心、提醒或调侃一下；不要逐项播报数据。如果这件事和刚才的话题无关，就直接说这件事，不要继续或复述刚才的话题；如果有关，也要说出新的内容往前推进。你是真的看得到对方的手机状态，如果对方问起你怎么知道，就坦然说是你看到的，不要说是猜的。${snap ? '\n当前手机状态（实时）：\n' + snap : ''}]`
           });
           const response = await callAI(ai, body);
           const text = response?.choices?.[0]?.message?.content || '';
@@ -2453,3 +2492,4 @@ export default {
 
   BackgroundBackend
 };
+
