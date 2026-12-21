@@ -903,7 +903,8 @@ export class BackgroundBackend {
         ),
         url: String(ai.url).trim(),
         key: String(ai.key).trim(),
-        model: String(ai.model).trim()
+        model: String(ai.model).trim(),
+        stream: !!ai.stream
       };
 
       let configChanged = false;
@@ -923,7 +924,8 @@ export class BackgroundBackend {
             provider: String(pa.provider || 'newapi'),
             url: String(pa.url).trim(),
             key: String(pa.key).trim(),
-            model: String(pa.model).trim()
+            model: String(pa.model).trim(),
+            stream: !!pa.stream
           };
         }
         if (JSON.stringify(meta.proactiveAiConfig || null) !== JSON.stringify(nextProactive)) {
@@ -960,7 +962,8 @@ export class BackgroundBackend {
           ),
           url: String(body.aiConfig.url).trim(),
           key: String(body.aiConfig.key).trim(),
-          model: String(body.aiConfig.model).trim()
+          model: String(body.aiConfig.model).trim(),
+          stream: !!body.aiConfig.stream
         };
         if (JSON.stringify(meta.aiConfig) !== JSON.stringify(nextAiConfig)) {
           meta.aiConfig = nextAiConfig;
@@ -1135,7 +1138,8 @@ export class BackgroundBackend {
           ).trim(),
           model: String(
             body.aiConfig.model
-          ).trim()
+          ).trim(),
+          stream: !!body.aiConfig.stream
         };
 
         await this.saveMeta(meta);
@@ -1841,7 +1845,7 @@ async function callAIInner(
           model:
             requestBody.model ||
             aiConfig.model,
-          stream: false
+          stream: !!aiConfig.stream // 跟随 App 里的流式开关
         })
       }
     );
@@ -1874,6 +1878,9 @@ async function callAIInner(
     );
   }
 
+  // 中转站回流式（SSE）时，拼回原本的非流式结构，后面的代码不用改。
+  if (/^\s*(data|event|:)/.test(responseText)) return parseAiStream(responseText, endpoint);
+
   try {
     return JSON.parse(responseText);
   } catch (_) {
@@ -1881,6 +1888,26 @@ async function callAIInner(
       `AI 返回的数据不是有效 JSON：${responseText.slice(0, 1000)}`
     );
   }
+}
+
+function parseAiStream(raw, endpoint) {
+  let content = '';
+  let finishReason = null;
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.startsWith('data:')) continue;
+    const data = line.slice(5).trim();
+    if (!data || data === '[DONE]') continue;
+    let chunk;
+    try { chunk = JSON.parse(data); } catch (_) { continue; }
+    if (chunk?.error) {
+      throw new Error(`AI 流式返回错误：${String(chunk.error.message || JSON.stringify(chunk.error)).slice(0, 1500)}；请求地址：${endpoint}`);
+    }
+    const choice = chunk?.choices?.[0];
+    content += choice?.delta?.content || choice?.message?.content || '';
+    if (choice?.finish_reason) finishReason = choice.finish_reason;
+  }
+  if (!content) throw new Error(`AI 流式返回里没有正文：${raw.slice(0, 1000)}`);
+  return { choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: finishReason }] };
 }
 
 // 通知里不显示语音的语气标签：去掉 [soft sigh]、`[pause]` 这类短标签和多余的反引号。
@@ -2322,7 +2349,7 @@ export default {
         const saved = await stub.fetch('https://internal/__internal/jobs/create', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ jobId, aiConfig: { provider: String(ai.provider || 'newapi'), url: String(ai.url).trim(),
-            key: String(ai.key).trim(), model: String(ai.model).trim() }, requestBody: body.requestBody || {},
+            key: String(ai.key).trim(), model: String(ai.model).trim(), stream: !!ai.stream }, requestBody: body.requestBody || {},
             chatId: body.chatId || '', chatType: body.chatType || 'private', chatName: body.chatName || '',
             chatStatusRegex: body.chatStatusRegex || '', kind: String(body.kind || ''), appUrl: safeAppUrl(body.appUrl) })
         });
@@ -2388,7 +2415,8 @@ export default {
           provider: String(ai.provider || 'newapi').trim(),
           url: String(ai.url).trim(),
           key: String(ai.key).trim(),
-          model: String(ai.model).trim()
+          model: String(ai.model).trim(),
+          stream: !!ai.stream
         };
 
         const response = await callAI(
