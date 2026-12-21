@@ -61,7 +61,7 @@ function cleanChatSnippet(raw, max = 100, fromEnd = false) {
     .replace(/<\/?user_input>/g, ' ')
     .replace(/\[system:[^\]]*\]/g, ' ')
     .replace(/\[[^\[\]：:]{1,40}?的表情包[：:]\s*([^\]]*)\]/g, '（表情包：$1）')
-    .replace(/\[[^\[\]：:]{1,40}?的语音[：:]\s*([^\]]*)\]/g, '（语音：$1）')
+    .replace(/\[[^\[\]：:]{1,40}?的语音[：:]\s*((?:\[[^\[\]]*\]|[^\]])*)\]/g, '（语音：$1）')
     .replace(/\[[^\[\]：:]{1,40}?发来的照片\/视频[：:]\s*([^\]]*)\]/g, '（照片：$1）')
     .replace(/\[[^\[\]：:]{1,40}?的消息[：:]\s*([\s\S]*?)\]/g, '$1 / ')
     .replace(/\s+/g, ' ')
@@ -1883,6 +1883,15 @@ async function callAIInner(
   }
 }
 
+// 通知里不显示语音的语气标签：去掉 [soft sigh]、`[pause]` 这类短标签和多余的反引号。
+function stripVoiceTags(text) {
+  return String(text == null ? '' : text)
+    .replace(/`?\[[^\[\]：:\r\n]{1,60}\]`?/g, '')
+    .replace(/`/g, '')
+    .replace(/[ \t\u3000]{2,}/g, ' ')
+    .trim();
+}
+
 function splitNotificationMessages(text, statusRegex = '') {
   let visible = String(text || '').trim();
   if (/<\/thinking>/i.test(visible) && !/^\s*<thinking>/i.test(visible)) visible = `<thinking>${visible}`;
@@ -1905,7 +1914,10 @@ function splitNotificationMessages(text, statusRegex = '') {
 
   // 按出现顺序取出「方括号消息」和「转发聊天记录」卡片（后者是 <名字转发的聊天记录>…</…> 标签，不是方括号）。
   const segments = [];
-  for (const match of visible.matchAll(/\[([^\]\r\n]+)\]|<([^<>\s\/]+转发的聊天记录)>[\s\S]*?<\/\2>/g)) {
+  // 方括号消息里可以夹着语音的语气标签，如 [某某的语音：`[soft sigh]` 你好 [pause] 再见]：
+  // 内层 [短标签]（不含冒号和方括号）算作消息内容的一部分，不再在第一个 ] 就收尾。
+  // 注意内层标签前后的反引号只当普通字符匹配，这样回溯是线性的，不会卡住 Worker。
+  for (const match of visible.matchAll(/\[((?:[^\[\]\r\n]|\[[^\[\]\r\n：:]{1,60}\])+)\]|<([^<>\s\/]+转发的聊天记录)>[\s\S]*?<\/\2>/g)) {
     if (match[1] !== undefined) segments.push(match[1].trim());
     else segments.push('\u0000forward');
   }
@@ -1946,7 +1958,8 @@ function splitNotificationMessages(text, statusRegex = '') {
     } else if (/的表情包[：:]/.test(segment) && payload) {
       messages.push(`发送了表情包：${payload}`);
     } else if (/的(?:消息|訊息)[：:]|并回复[：:]|的(?:语音|語音)[：:]|发来的(?:照片|视频|視頻)(?:\/(?:视频|視頻))?[：:]|的[转轉][账賬帳][：:]|送来的礼物[：:]/.test(segment) && payload) {
-      messages.push(payload);
+      // 语音里的语气标签（[whispers]、`[pause]`）只给语音合成用，通知里不显示
+      messages.push(/的(?:语音|語音)[：:]/.test(segment) ? (stripVoiceTags(payload) || '发来一条语音') : payload);
     } else if (/撤回了一条消息[：:]/.test(segment) && payload) {
       messages.push(`撤回消息：${payload}`);
     } else if (/向.*发起了(?:视频|语音)通话/.test(segment)) {
@@ -2492,4 +2505,3 @@ export default {
 
   BackgroundBackend
 };
-
