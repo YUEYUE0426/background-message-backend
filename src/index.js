@@ -71,6 +71,36 @@ function cleanChatSnippet(raw, max = 100, fromEnd = false) {
   return t;
 }
 
+// App 在「发请求之前」就把请求内容同步给后台了，里面没有这次的回复。
+// 回复生成后要补进去，不然主动消息 / 手机陪伴看不到角色刚说过的话，会把同一句再说一遍。
+function appendReplyToBody(body, content) {
+  if (!body || !Array.isArray(body.messages)) return null;
+  let reply = String(content || '');
+  const end = reply.toLowerCase().lastIndexOf('</thinking>');
+  if (end >= 0) reply = reply.slice(end + '</thinking>'.length);
+  reply = reply.trim();
+  if (!reply) return null;
+
+  // 去掉只给当次请求用的 CoT 触发器和预填
+  const messages = body.messages.filter(m =>
+    !/^\s*(\[incipere\]|<thinking>)\s*$/.test(messageText(m))
+  );
+  // 旧的 <user_input> 外框和「当前时间」已经过期，拿掉，免得 AI 以为那句话还没回
+  const unwrap = text => text
+    .replace(/<\/?user_input>\n?/g, '')
+    .replace(/\[system: 当前时间[^\]]*\]\n?/g, '');
+  const cleaned = messages.map(m => {
+    if (m.role !== 'user') return m;
+    if (typeof m.content === 'string') return { ...m, content: unwrap(m.content) };
+    if (Array.isArray(m.content)) {
+      return { ...m, content: m.content.map(p => (p && typeof p.text === 'string' ? { ...p, text: unwrap(p.text) } : p)) };
+    }
+    return m;
+  });
+  cleaned.push({ role: 'assistant', content: reply });
+  return { ...body, messages: cleaned };
+}
+
 function messageText(message) {
   if (!message) return '';
   if (typeof message.content === 'string') return message.content;
@@ -707,6 +737,25 @@ export class BackgroundBackend {
         meta.pendingMessages.push({ id: body.jobId, chatId: job.chatId, chatType: job.chatType,
           role: 'assistant', content: String(content), timestamp: job.updatedAt });
         meta.pendingMessages = limitPendingMessages(meta.pendingMessages);
+
+        // 把这次回复补进后台保存的对话里
+        const chat = meta.chats?.[job.chatId];
+        if (chat && chat.bodyParts > 0) {
+          try {
+            const next = appendReplyToBody(await this.getBig(bodyKey(job.chatId), chat.bodyParts), content);
+            if (next) {
+              const parts = await this.putBig(bodyKey(job.chatId), trimAutoReplyBody(next));
+              if (parts < chat.bodyParts) {
+                const keys = Array.from({ length: chat.bodyParts - parts }, (_, i) => `${bodyKey(job.chatId)}:${parts + i}`);
+                await this.state.storage.delete(keys);
+              }
+              chat.bodyParts = parts;
+              chat.bodyRev = (chat.bodyRev || 0) + 1;
+            }
+          } catch (error) {
+            console.warn('[BackgroundBackend] 补存回复失败', job.chatId, error);
+          }
+        }
         await this.saveMeta(meta);
 
         const notificationMessages = splitNotificationMessages(content, job.chatStatusRegex || meta.chats?.[job.chatId]?.statusRegex || '');
