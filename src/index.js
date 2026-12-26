@@ -1248,7 +1248,9 @@ export class BackgroundBackend {
         const chat = meta0.chats[chatId];
         const S = stateNew[chatId] || (stateNew[chatId] = {});
         if (S.seen === undefined) { S.seen = st.seq || 0; continue; }
-        const pick = phonePick(c, S, st, now);
+        let appHost = '';
+        try { appHost = new URL(chat.appUrl).hostname; } catch { /* 没记到网址就只按名字认 */ }
+        const pick = phonePick({ ...c, appHost }, S, st, now);
         if (!pick) continue;
         S.lastProactive = now;
         if (pick.kind === 'app') S.lastApp = now;
@@ -1269,9 +1271,11 @@ export class BackgroundBackend {
           const rc = buildPhoneRecap(chat, body.messages, M);
           const recapPart = rc.lines.length ? `\n最近的聊天记录（从早到晚）：${rc.lines.join(' ｜ ')}` : '';
           const saidPart = rc.said.length ? `\n你已经说过的话（不要再说一遍，也不要换个说法、换个动作重复）：${rc.said.map(x => '“' + x + '”').join('、')}` : '';
+          // 屏幕使用时间单独一套要求：查岗（与前台 phone_status.js 一致）
+          const screenAsk = `现在由你主动对${M}说话，这次是查岗：你刚翻看了对方的屏幕使用时间。从里面挑一到三个你最在意的 App 或网站，点名说出名字和用了多久，结合它是做什么的（聊天、短视频、游戏、购物、看书、工作……）和现在几点，猜一猜对方刚才在干嘛，再按你的性格和你们的关系追问、吃醋、吐槽或要个解释。重点是“拿这些时间在做什么、和谁”，不要往眼睛酸不酸、注意休息、保护视力这类健康叮嘱上带，之前这样说过也不要沿用。只能根据上面列出的 App 和时长说，没列出的不要编；如果只有总时长、没有具体 App，就直接追问对方都在看什么。标着 UmU 的时间是对方在跟你聊天，不是在看别的网页；Safari 或浏览器的时间里也可能有一部分是在和你聊天，不要只追问“看了什么网页”，优先问别的 App。两到四句，像随口盘问，不要写成数据报告。`;
           body.messages.push({
             role: 'user',
-            content: `[system: 手机状态同步：${M}${pick.d}（${phoneHHMM(c.tz, pick.t)}）。这是刚刚发生的一件新情况，不是${M}发来的聊天消息，不要当成是在回应你上一句话。${recapPart}${saidPart}\n现在由你主动对${M}说话：只针对这件新情况，用自己的口吻自然回应，一两句即可，可以关心、提醒或调侃一下；不要逐项播报数据。如果这件事和刚才的话题无关，就直接说这件事，不要继续或复述刚才的话题；如果有关，也要说出新的内容往前推进。你是真的看得到对方的手机状态，如果对方问起你怎么知道，就坦然说是你看到的，不要说是猜的。${snap ? '\n当前手机状态（实时）：\n' + snap : ''}]`
+            content: `[system: 手机状态同步：${M}${pick.d}（${phoneHHMM(c.tz, pick.t)}）。这是刚刚发生的一件新情况，不是${M}发来的聊天消息，不要当成是在回应你上一句话。${recapPart}${saidPart}\n${pick.ev === 'screen' ? screenAsk : `现在由你主动对${M}说话：只针对这件新情况，用自己的口吻自然回应，一两句即可，可以关心、提醒或调侃一下；不要逐项播报数据。`}如果这件事和刚才的话题无关，就直接说这件事，不要继续或复述刚才的话题；如果有关，也要说出新的内容往前推进。你是真的看得到对方的手机状态，如果对方问起你怎么知道，就坦然说是你看到的，不要说是猜的。${snap ? '\n当前手机状态（实时）：\n' + snap : ''}]`
           });
           const response = await callAI(ai, body);
           const text = response?.choices?.[0]?.message?.content || '';
@@ -1610,7 +1614,7 @@ function phoneParseDurSec(txt) {
   if (/^\d+(?:\.\d+)?$/.test(s)) return Math.round(parseFloat(s));
   return null;
 }
-function phoneParseScreen(raw) {
+function phoneParseScreen(raw, appHost = '') {
   const map = {}; let total = null;
   String(raw || '').split(/\n+/).forEach(line0 => {
     const line = line0.replace(/^[\s\-•·*]+/, '').trim();
@@ -1624,6 +1628,9 @@ function phoneParseScreen(raw) {
     if (/^https?:\/\//i.test(name)) { try { name = new URL(name).host || name; } catch { name = name.replace(/^https?:\/\//i, '').split('/')[0]; } }
     if (!name || sec === null) return;
     if (/^(总计|總計|合计|合計|总共|總共|全部|total|all\b|屏幕使用时间|螢幕使用時間|screen time)/i.test(name)) { total = Math.max(total || 0, sec); return; }
+    // UmU 是网页部署的，屏幕使用时间里会以网址或图标名出现：认出来，免得角色一直追问“在看什么网页”（与前台一致）
+    const bare = v => String(v || '').toLowerCase().replace(/^www\./, '').replace(/[:/].*$/, '');
+    if (/^(uwu|umu)$/i.test(name) || (appHost && bare(name) === bare(appHost))) name = 'UmU（就是在和你聊天的这个 App）';
     map[name] = (map[name] || 0) + sec;
   });
   const items = Object.keys(map).filter(n => map[n] >= 60).map(n => ({ n, s: map[n] })).sort((a, b) => b.s - a.s);
@@ -1636,9 +1643,9 @@ function phoneFmtDur(ms) {
   const h = Math.floor(m / 60), r = m % 60;
   return r ? `${h} 小时 ${r} 分钟` : `${h} 小时`;
 }
-function phoneScreenLine(sc, tz) {
+function phoneScreenLine(sc, tz, appHost) {
   if (!sc || !sc.raw || !sc.at) return '';
-  const p = phoneParseScreen(sc.raw);
+  const p = phoneParseScreen(sc.raw, appHost);
   if (!p.items.length && p.total === null) return '';
   const parts = [];
   if (p.total !== null) parts.push(`总计 ${phoneFmtDur(p.total * 1000)}`);
@@ -1694,7 +1701,7 @@ function phonePick(c, S, st, now) {
     const sat = st.screen.at;
     if (S.screenSeenAt === undefined) S.screenSeenAt = sat;
     else if (sat > S.screenSeenAt) {
-      const sl = now - sat <= PHONE_FRESH_MS ? phoneScreenLine(st.screen, c.tz) : '';
+      const sl = now - sat <= PHONE_FRESH_MS ? phoneScreenLine(st.screen, c.tz, c.appHost) : '';
       if (sl) cands.push({ t: sat, kind: 'misc', ev: 'screen', since: sat, d: `刚刚同步了屏幕使用时间。${sl}` });
       else S.screenSeenAt = sat;
     }
