@@ -61,7 +61,7 @@ function cleanChatSnippet(raw, max = 100, fromEnd = false) {
     .replace(/<\/?user_input>/g, ' ')
     .replace(/\[system:[^\]]*\]/g, ' ')
     .replace(/\[[^\[\]：:]{1,40}?的表情包[：:]\s*([^\]]*)\]/g, '（表情包：$1）')
-    .replace(/\[[^\[\]：:]{1,40}?的语音[：:]\s*([^\]]*)\]/g, '（语音：$1）')
+    .replace(/\[[^\[\]：:]{1,40}?的语音[：:]\s*((?:\[[^\[\]]*\]|[^\]])*)\]/g, '（语音：$1）')
     .replace(/\[[^\[\]：:]{1,40}?发来的照片\/视频[：:]\s*([^\]]*)\]/g, '（照片：$1）')
     .replace(/\[[^\[\]：:]{1,40}?的消息[：:]\s*([\s\S]*?)\]/g, '$1 / ')
     .replace(/\s+/g, ' ')
@@ -69,6 +69,36 @@ function cleanChatSnippet(raw, max = 100, fromEnd = false) {
     .trim();
   if (t.length > max) t = fromEnd ? '…' + t.slice(-max) : t.slice(0, max) + '…';
   return t;
+}
+
+// App 在「发请求之前」就把请求内容同步给后台了，里面没有这次的回复。
+// 回复生成后要补进去，不然主动消息 / 手机陪伴看不到角色刚说过的话，会把同一句再说一遍。
+function appendReplyToBody(body, content) {
+  if (!body || !Array.isArray(body.messages)) return null;
+  let reply = String(content || '');
+  const end = reply.toLowerCase().lastIndexOf('</thinking>');
+  if (end >= 0) reply = reply.slice(end + '</thinking>'.length);
+  reply = reply.trim();
+  if (!reply) return null;
+
+  // 去掉只给当次请求用的 CoT 触发器和预填
+  const messages = body.messages.filter(m =>
+    !/^\s*(\[incipere\]|<thinking>)\s*$/.test(messageText(m))
+  );
+  // 旧的 <user_input> 外框和「当前时间」已经过期，拿掉，免得 AI 以为那句话还没回
+  const unwrap = text => text
+    .replace(/<\/?user_input>\n?/g, '')
+    .replace(/\[system: 当前时间[^\]]*\]\n?/g, '');
+  const cleaned = messages.map(m => {
+    if (m.role !== 'user') return m;
+    if (typeof m.content === 'string') return { ...m, content: unwrap(m.content) };
+    if (Array.isArray(m.content)) {
+      return { ...m, content: m.content.map(p => (p && typeof p.text === 'string' ? { ...p, text: unwrap(p.text) } : p)) };
+    }
+    return m;
+  });
+  cleaned.push({ role: 'assistant', content: reply });
+  return { ...body, messages: cleaned };
 }
 
 function messageText(message) {
@@ -138,6 +168,42 @@ function buildProactiveNotice(chat, messages, now = Date.now()) {
     + `1. 话题还没结束（有没说完的事、约定、问题，或我说过要去做某件事）：可以顺着它接着聊，但要往前推进。时间已经过去了，那件事很可能已经发生或结束，可以自然地问进展或结果，不要再去回应我那句话，也不要把你已经做过的举动（比如亲亲、道别、嘱咐）再做一遍。\n`
     + `2. 话题已经自然结束：你可以自己找个话题（符合你的人设和日常，比如分享你这会儿在做的事、想到的事），也可以只是随口简短说一两句，不必每次都硬开新话题。\n`
     + `无论哪种，都不要换个说法重复你上一次说过的话。]`;
+}
+
+// ---- 手机状态陪伴的「小抄」----
+// 给角色一份「刚才聊到哪、你已经说过什么」，避免它把上一句话再说一遍（与 UwU 前台 phone_status.js 的 recapForReact 一致）。
+function buildPhoneRecap(chat, messages, myName) {
+  const me = (chat && chat.realName) || '你';
+  const tidy = (raw) => cleanChatSnippet(raw, 60).replace(/[\[\]]/g, '');
+  let lines = [], said = [];
+  const list = Array.isArray(messages) ? messages : [];
+  for (let i = list.length - 1; i >= 0 && lines.length < 6; i--) {
+    const m = list[i];
+    if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+    const raw = messageText(m);
+    if (/^\s*\[(?:system|系统通知)/.test(raw) || /^\s*\[incipere\]\s*$/.test(raw) || /^\s*<thinking>\s*$/.test(raw)) continue;
+    const txt = tidy(raw);
+    if (!txt) continue;
+    if (m.role === 'assistant') { lines.unshift(`${me}：${txt}`); if (said.length < 3) said.unshift(txt); }
+    else lines.unshift(`${myName}：${txt}`);
+  }
+  // 聊天记录放在 system 里的 <chat_history> 块（占位符模式）时，消息数组里没有历史，从这个块的末尾找
+  if (!said.length) {
+    const sys = messageText(list.find(m => m && m.role === 'system'));
+    const block = sys.match(/<chat_history>([\s\S]*?)<\/chat_history>/);
+    if (block) {
+      const rows = block[1].split('\n').filter(l => l.trim() && !/^\s*\[system:/.test(l)).slice(-6);
+      lines = []; said = [];
+      for (const row of rows) {
+        const txt = tidy(row);
+        if (!txt) continue;
+        lines.push(txt);
+        if (row.startsWith(`${me}:`) || row.startsWith(`${me}：`)) said.push(tidy(row.slice(me.length + 1)));
+      }
+      said = said.filter(Boolean).slice(-3);
+    }
+  }
+  return { lines, said };
 }
 
 // 恒定时间比较：不因为前几位相同就更早返回，避免通过响应时间间接猜出 Token。
@@ -671,6 +737,25 @@ export class BackgroundBackend {
         meta.pendingMessages.push({ id: body.jobId, chatId: job.chatId, chatType: job.chatType,
           role: 'assistant', content: String(content), timestamp: job.updatedAt });
         meta.pendingMessages = limitPendingMessages(meta.pendingMessages);
+
+        // 把这次回复补进后台保存的对话里
+        const chat = meta.chats?.[job.chatId];
+        if (chat && chat.bodyParts > 0) {
+          try {
+            const next = appendReplyToBody(await this.getBig(bodyKey(job.chatId), chat.bodyParts), content);
+            if (next) {
+              const parts = await this.putBig(bodyKey(job.chatId), trimAutoReplyBody(next));
+              if (parts < chat.bodyParts) {
+                const keys = Array.from({ length: chat.bodyParts - parts }, (_, i) => `${bodyKey(job.chatId)}:${parts + i}`);
+                await this.state.storage.delete(keys);
+              }
+              chat.bodyParts = parts;
+              chat.bodyRev = (chat.bodyRev || 0) + 1;
+            }
+          } catch (error) {
+            console.warn('[BackgroundBackend] 补存回复失败', job.chatId, error);
+          }
+        }
         await this.saveMeta(meta);
 
         const notificationMessages = splitNotificationMessages(content, job.chatStatusRegex || meta.chats?.[job.chatId]?.statusRegex || '');
@@ -867,7 +952,8 @@ export class BackgroundBackend {
         ),
         url: String(ai.url).trim(),
         key: String(ai.key).trim(),
-        model: String(ai.model).trim()
+        model: String(ai.model).trim(),
+        stream: !!ai.stream
       };
 
       let configChanged = false;
@@ -887,7 +973,8 @@ export class BackgroundBackend {
             provider: String(pa.provider || 'newapi'),
             url: String(pa.url).trim(),
             key: String(pa.key).trim(),
-            model: String(pa.model).trim()
+            model: String(pa.model).trim(),
+            stream: !!pa.stream
           };
         }
         if (JSON.stringify(meta.proactiveAiConfig || null) !== JSON.stringify(nextProactive)) {
@@ -924,7 +1011,8 @@ export class BackgroundBackend {
           ),
           url: String(body.aiConfig.url).trim(),
           key: String(body.aiConfig.key).trim(),
-          model: String(body.aiConfig.model).trim()
+          model: String(body.aiConfig.model).trim(),
+          stream: !!body.aiConfig.stream
         };
         if (JSON.stringify(meta.aiConfig) !== JSON.stringify(nextAiConfig)) {
           meta.aiConfig = nextAiConfig;
@@ -1099,7 +1187,8 @@ export class BackgroundBackend {
           ).trim(),
           model: String(
             body.aiConfig.model
-          ).trim()
+          ).trim(),
+          stream: !!body.aiConfig.stream
         };
 
         await this.saveMeta(meta);
@@ -1159,7 +1248,9 @@ export class BackgroundBackend {
         const chat = meta0.chats[chatId];
         const S = stateNew[chatId] || (stateNew[chatId] = {});
         if (S.seen === undefined) { S.seen = st.seq || 0; continue; }
-        const pick = phonePick(c, S, st, now);
+        let appHost = '';
+        try { appHost = new URL(chat.appUrl).hostname; } catch { /* 没记到网址就只按名字认 */ }
+        const pick = phonePick({ ...c, appHost }, S, st, now);
         if (!pick) continue;
         S.lastProactive = now;
         if (pick.kind === 'app') S.lastApp = now;
@@ -1177,9 +1268,14 @@ export class BackgroundBackend {
           body.model = ai.model;
           const M = c.myName || '用户';
           const snap = phoneDescribe(c, st, now);
+          const rc = buildPhoneRecap(chat, body.messages, M);
+          const recapPart = rc.lines.length ? `\n最近的聊天记录（从早到晚）：${rc.lines.join(' ｜ ')}` : '';
+          const saidPart = rc.said.length ? `\n你已经说过的话（不要再说一遍，也不要换个说法、换个动作重复）：${rc.said.map(x => '“' + x + '”').join('、')}` : '';
+          // 屏幕使用时间单独一套要求：查岗（与前台 phone_status.js 一致）
+          const screenAsk = `现在由你主动对${M}说话：你刚翻了对方的屏幕使用时间，要查岗。上面的数据只是给你自己看的线索，绝对不要念出来：不列清单、不逐个报 App 和时长、不说总时长，对方自己知道用了多久。只挑一个你最在意的点，开口先给你的反应，情绪和语气完全按你的人设、你们现在的关系和最近的气氛来，这个角色会怎么反应就怎么反应，不用刻意演某种情绪，最多顺口提一个 App 名字，时间用“半天”“那么久”这种口语带过。可以结合这个 App 是干嘛的和现在几点，猜对方刚才在做什么，猜测不要当成事实。最后留一个让对方接得下去的话头，用这个角色自己会用的方式，不要只问“在干嘛”。像发消息一样短，一到三句。标着 UmU 的时间是对方在跟你聊天，Safari 或浏览器里也可能有一部分是，不要当成在看别的网页。不要说眼睛、休息、护眼这类叮嘱；之前像报时间或叮嘱健康的说法都不要沿用。没列出的 App 不要编。`;
           body.messages.push({
             role: 'user',
-            content: `[system: 手机状态同步：${M}${pick.d}（${phoneHHMM(c.tz, pick.t)}）。现在由你主动对${M}说话：用自己的口吻自然地回应这件事，一两句即可，可以结合刚才的聊天氛围和你的性格，关心、提醒或调侃一下；不要逐项播报数据。你是真的看得到对方的手机状态，如果对方问起你怎么知道，就坦然说是你看到的，不要说是猜的。如果这和刚才聊天的氛围不搭，就顺着当前话题带过。${snap ? '\n当前手机状态（实时）：\n' + snap : ''}]`
+            content: `[system: 手机状态同步：${M}${pick.d}（${phoneHHMM(c.tz, pick.t)}）。这是刚刚发生的一件新情况，不是${M}发来的聊天消息，不要当成是在回应你上一句话。${recapPart}${saidPart}\n${pick.ev === 'screen' ? screenAsk : `现在由你主动对${M}说话：只针对这件新情况，用自己的口吻自然回应，一两句即可，可以关心、提醒或调侃一下；不要逐项播报数据。`}如果这件事和刚才的话题无关，就直接说这件事，不要继续或复述刚才的话题；如果有关，也要说出新的内容往前推进。你是真的看得到对方的手机状态，如果对方问起你怎么知道，就坦然说是你看到的，不要说是猜的。${snap ? '\n当前手机状态（实时）：\n' + snap : ''}]`
           });
           const response = await callAI(ai, body);
           const text = response?.choices?.[0]?.message?.content || '';
@@ -1518,7 +1614,7 @@ function phoneParseDurSec(txt) {
   if (/^\d+(?:\.\d+)?$/.test(s)) return Math.round(parseFloat(s));
   return null;
 }
-function phoneParseScreen(raw) {
+function phoneParseScreen(raw, appHost = '') {
   const map = {}; let total = null;
   String(raw || '').split(/\n+/).forEach(line0 => {
     const line = line0.replace(/^[\s\-•·*]+/, '').trim();
@@ -1532,6 +1628,9 @@ function phoneParseScreen(raw) {
     if (/^https?:\/\//i.test(name)) { try { name = new URL(name).host || name; } catch { name = name.replace(/^https?:\/\//i, '').split('/')[0]; } }
     if (!name || sec === null) return;
     if (/^(总计|總計|合计|合計|总共|總共|全部|total|all\b|屏幕使用时间|螢幕使用時間|screen time)/i.test(name)) { total = Math.max(total || 0, sec); return; }
+    // UmU 是网页部署的，屏幕使用时间里会以网址或图标名出现：认出来，免得角色一直追问“在看什么网页”（与前台一致）
+    const bare = v => String(v || '').toLowerCase().replace(/^www\./, '').replace(/[:/].*$/, '');
+    if (/^(uwu|umu)$/i.test(name) || (appHost && bare(name) === bare(appHost))) name = 'UmU（就是在和你聊天的这个 App）';
     map[name] = (map[name] || 0) + sec;
   });
   const items = Object.keys(map).filter(n => map[n] >= 60).map(n => ({ n, s: map[n] })).sort((a, b) => b.s - a.s);
@@ -1544,9 +1643,9 @@ function phoneFmtDur(ms) {
   const h = Math.floor(m / 60), r = m % 60;
   return r ? `${h} 小时 ${r} 分钟` : `${h} 小时`;
 }
-function phoneScreenLine(sc, tz) {
+function phoneScreenLine(sc, tz, appHost) {
   if (!sc || !sc.raw || !sc.at) return '';
-  const p = phoneParseScreen(sc.raw);
+  const p = phoneParseScreen(sc.raw, appHost);
   if (!p.items.length && p.total === null) return '';
   const parts = [];
   if (p.total !== null) parts.push(`总计 ${phoneFmtDur(p.total * 1000)}`);
@@ -1602,7 +1701,7 @@ function phonePick(c, S, st, now) {
     const sat = st.screen.at;
     if (S.screenSeenAt === undefined) S.screenSeenAt = sat;
     else if (sat > S.screenSeenAt) {
-      const sl = now - sat <= PHONE_FRESH_MS ? phoneScreenLine(st.screen, c.tz) : '';
+      const sl = now - sat <= PHONE_FRESH_MS ? phoneScreenLine(st.screen, c.tz, c.appHost) : '';
       if (sl) cands.push({ t: sat, kind: 'misc', ev: 'screen', since: sat, d: `刚刚同步了屏幕使用时间。${sl}` });
       else S.screenSeenAt = sat;
     }
@@ -1802,7 +1901,7 @@ async function callAIInner(
           model:
             requestBody.model ||
             aiConfig.model,
-          stream: false
+          stream: !!aiConfig.stream // 跟随 App 里的流式开关
         })
       }
     );
@@ -1835,6 +1934,9 @@ async function callAIInner(
     );
   }
 
+  // 中转站回流式（SSE）时，拼回原本的非流式结构，后面的代码不用改。
+  if (/^\s*(data|event|:)/.test(responseText)) return parseAiStream(responseText, endpoint);
+
   try {
     return JSON.parse(responseText);
   } catch (_) {
@@ -1842,6 +1944,35 @@ async function callAIInner(
       `AI 返回的数据不是有效 JSON：${responseText.slice(0, 1000)}`
     );
   }
+}
+
+function parseAiStream(raw, endpoint) {
+  let content = '';
+  let finishReason = null;
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.startsWith('data:')) continue;
+    const data = line.slice(5).trim();
+    if (!data || data === '[DONE]') continue;
+    let chunk;
+    try { chunk = JSON.parse(data); } catch (_) { continue; }
+    if (chunk?.error) {
+      throw new Error(`AI 流式返回错误：${String(chunk.error.message || JSON.stringify(chunk.error)).slice(0, 1500)}；请求地址：${endpoint}`);
+    }
+    const choice = chunk?.choices?.[0];
+    content += choice?.delta?.content || choice?.message?.content || '';
+    if (choice?.finish_reason) finishReason = choice.finish_reason;
+  }
+  if (!content) throw new Error(`AI 流式返回里没有正文：${raw.slice(0, 1000)}`);
+  return { choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: finishReason }] };
+}
+
+// 通知里不显示语音的语气标签：去掉 [soft sigh]、`[pause]` 这类短标签和多余的反引号。
+function stripVoiceTags(text) {
+  return String(text == null ? '' : text)
+    .replace(/`?\[[^\[\]：:\r\n]{1,60}\]`?/g, '')
+    .replace(/`/g, '')
+    .replace(/[ \t\u3000]{2,}/g, ' ')
+    .trim();
 }
 
 function splitNotificationMessages(text, statusRegex = '') {
@@ -1866,7 +1997,10 @@ function splitNotificationMessages(text, statusRegex = '') {
 
   // 按出现顺序取出「方括号消息」和「转发聊天记录」卡片（后者是 <名字转发的聊天记录>…</…> 标签，不是方括号）。
   const segments = [];
-  for (const match of visible.matchAll(/\[([^\]\r\n]+)\]|<([^<>\s\/]+转发的聊天记录)>[\s\S]*?<\/\2>/g)) {
+  // 方括号消息里可以夹着语音的语气标签，如 [某某的语音：`[soft sigh]` 你好 [pause] 再见]：
+  // 内层 [短标签]（不含冒号和方括号）算作消息内容的一部分，不再在第一个 ] 就收尾。
+  // 注意内层标签前后的反引号只当普通字符匹配，这样回溯是线性的，不会卡住 Worker。
+  for (const match of visible.matchAll(/\[((?:[^\[\]\r\n]|\[[^\[\]\r\n：:]{1,60}\])+)\]|<([^<>\s\/]+转发的聊天记录)>[\s\S]*?<\/\2>/g)) {
     if (match[1] !== undefined) segments.push(match[1].trim());
     else segments.push('\u0000forward');
   }
@@ -1907,7 +2041,8 @@ function splitNotificationMessages(text, statusRegex = '') {
     } else if (/的表情包[：:]/.test(segment) && payload) {
       messages.push(`发送了表情包：${payload}`);
     } else if (/的(?:消息|訊息)[：:]|并回复[：:]|的(?:语音|語音)[：:]|发来的(?:照片|视频|視頻)(?:\/(?:视频|視頻))?[：:]|的[转轉][账賬帳][：:]|送来的礼物[：:]/.test(segment) && payload) {
-      messages.push(payload);
+      // 语音里的语气标签（[whispers]、`[pause]`）只给语音合成用，通知里不显示
+      messages.push(/的(?:语音|語音)[：:]/.test(segment) ? (stripVoiceTags(payload) || '发来一条语音') : payload);
     } else if (/撤回了一条消息[：:]/.test(segment) && payload) {
       messages.push(`撤回消息：${payload}`);
     } else if (/向.*发起了(?:视频|语音)通话/.test(segment)) {
@@ -2270,7 +2405,7 @@ export default {
         const saved = await stub.fetch('https://internal/__internal/jobs/create', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ jobId, aiConfig: { provider: String(ai.provider || 'newapi'), url: String(ai.url).trim(),
-            key: String(ai.key).trim(), model: String(ai.model).trim() }, requestBody: body.requestBody || {},
+            key: String(ai.key).trim(), model: String(ai.model).trim(), stream: !!ai.stream }, requestBody: body.requestBody || {},
             chatId: body.chatId || '', chatType: body.chatType || 'private', chatName: body.chatName || '',
             chatStatusRegex: body.chatStatusRegex || '', kind: String(body.kind || ''), appUrl: safeAppUrl(body.appUrl) })
         });
@@ -2336,7 +2471,8 @@ export default {
           provider: String(ai.provider || 'newapi').trim(),
           url: String(ai.url).trim(),
           key: String(ai.key).trim(),
-          model: String(ai.model).trim()
+          model: String(ai.model).trim(),
+          stream: !!ai.stream
         };
 
         const response = await callAI(
@@ -2453,4 +2589,3 @@ export default {
 
   BackgroundBackend
 };
-
